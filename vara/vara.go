@@ -41,6 +41,7 @@ type Modem struct {
 	scheme         string
 	myCall         string
 	dialCall       string
+	dialMu         sync.Mutex
 	config         ModemConfig
 	bandwidth      string
 	cmdConn        *net.TCPConn
@@ -333,14 +334,13 @@ func (m *Modem) handleDisconnected() {
 }
 
 func (m *Modem) handleConnected(cmd string) {
-	wasConnecting := m.connectedState == connecting
 	m.connectedState = connected
 	parts := strings.Split(cmd, " ")
 	if len(parts) < 3 {
 		panic(fmt.Sprintf("unexpected CONNECTED command: %q", cmd))
 	}
 	switch src, dst := parts[1], parts[2]; {
-	case src == m.myCall || (wasConnecting && strings.EqualFold(src, m.dialCall)):
+	case src == m.myCall || m.isDialCall(src):
 		// Handled by DialURL through pubsub.
 	case dst == m.myCall:
 		select {

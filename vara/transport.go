@@ -71,10 +71,11 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	}
 
 	// Start connecting
-	m.dialCall = myCall
 	m.connectedState = connecting
 	cmds, cancel := m.cmds.Subscribe("CONNECTED", "DISCONNECTED")
 	defer cancel()
+	m.setDialCall(myCall)
+	defer m.setDialCall("")
 	if err := m.writeCmd(fmt.Sprintf("CONNECT %s %s", myCall, url.Target)); err != nil {
 		return nil, err
 	}

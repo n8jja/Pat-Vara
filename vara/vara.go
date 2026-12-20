@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dario.cat/mergo"
@@ -44,6 +45,7 @@ type Modem struct {
 	bandwidth      string
 	cmdConn        *net.TCPConn
 	dataConn       *net.TCPConn
+	cmdDone        chan struct{}
 	busy           bool
 	busyFunc       BusyFunc
 	cmds           pubSub
@@ -51,12 +53,15 @@ type Modem struct {
 	connectedState connectedState
 	rig            transport.PTTController
 
-	bufferCount *bufferCount
-	closeOnce   sync.Once
-	closed      bool
+	bufferCount   *bufferCount
+	closeOnce     sync.Once
+	cmdWriteMu    sync.Mutex
+	disconnecting bool // guarded by cmdWriteMu
+	closedMu      sync.RWMutex
+	closed        bool
 }
 
-type connectedState int
+type connectedState int32
 
 const (
 	connected connectedState = iota
@@ -82,6 +87,7 @@ func NewModem(scheme string, myCall string, config ModemConfig) (*Modem, error) 
 		config:         config,
 		busy:           false,
 		cmds:           newPubSub(),
+		cmdDone:        make(chan struct{}),
 		inboundConns:   make(chan *conn),
 		connectedState: disconnected,
 		bufferCount:    newBufferCount(),
@@ -158,44 +164,62 @@ func (m *Modem) SetBandwidth(bandwidth string) error {
 
 // Idle returns true if the modem is not in a connecting or connected state.
 func (m *Modem) Idle() bool {
-	return m.connectedState == disconnected
+	return m.state() == disconnected
 }
 
 // Close closes the RF and then the TCP connections to the VARA modem. Blocks until finished.
 func (m *Modem) Close() error {
+	return m.closeWithTimeout(time.Minute)
+}
+
+func (m *Modem) closeWithTimeout(timeout time.Duration) error {
 	m.closeOnce.Do(func() {
-		m.closed = true
+		m.markClosed()
 		defer func() {
+			m.cmdConn.Close()
 			m.cmds.Close()
+			<-m.cmdDone
 			close(m.inboundConns)
 			m.dataConn.Close()
-			m.cmdConn.Close()
+			m.sendPTT(false)
 		}()
 
-		// Disconnect if connected
-		connectChange, cancel := m.cmds.Subscribe("DISCONNECTED", "CONNECTED")
-		defer cancel()
-		if m.connectedState != disconnected {
-			// Send DISCONNECT command
-			if err := m.writeCmd("DISCONNECT"); err != nil {
-				// We have already lost connection with the modem, just publish that the state is disconnected and return.
-				m.cmds.Publish("DISCONNECTED")
+		if m.state() != disconnected {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			connectChange, unsubscribe, subscribed := m.cmds.subscribeUntil(ctx.Done(), "DISCONNECTED", "CONNECTED")
+			defer unsubscribe()
+			if !subscribed {
+				m.writeCmdDuringClose("ABORT")
 				m.handleDisconnected()
 				return
 			}
+			// Subscribe before checking state: a concurrent session close may
+			// already have requested or completed the disconnect.
+			waiting, err := m.requestDisconnect(true)
+			if err != nil {
+				// The command connection is unavailable; cleanup closes subscribers.
+				m.handleDisconnected()
+				return
+			}
+			if !waiting {
+				return
+			}
 			select {
-			case res := <-connectChange:
-				if res != "DISCONNECTED" {
+			case res, ok := <-connectChange:
+				if ok && res != "DISCONNECTED" {
 					log.Println("Disconnect failed, aborting!")
-					m.Abort()
+					m.writeCmdDuringClose("ABORT")
+					m.handleDisconnected()
 				}
-			case <-time.After(time.Second * 60):
-				m.Abort()
+			case <-m.cmdDone:
+				// The command connection closed before an acknowledgment.
+				m.handleDisconnected()
+			case <-ctx.Done():
+				m.writeCmdDuringClose("ABORT")
+				m.handleDisconnected()
 			}
 		}
-
-		// Make sure to stop TX (should have already happened, but this is a backup)
-		m.sendPTT(false)
 	})
 	return nil
 }
@@ -224,14 +248,49 @@ func disconnectTCP(name string, port *net.TCPConn) *net.TCPConn {
 
 // wrapper around m.cmdConn.Write
 func (m *Modem) writeCmd(cmd string) error {
+	m.cmdWriteMu.Lock()
+	defer m.cmdWriteMu.Unlock()
 	debugPrint3("writing cmd: %v", cmd)
-	if m.closed {
+	if m.isClosed() {
 		return ErrModemClosed
 	}
+	return m.writeCommand(cmd)
+}
+
+// requestDisconnect starts at most one disconnect for the current link. Callers
+// must subscribe to DISCONNECTED before calling it, then wait when it returns true.
+func (m *Modem) requestDisconnect(duringClose bool) (bool, error) {
+	m.cmdWriteMu.Lock()
+	defer m.cmdWriteMu.Unlock()
+	if m.state() == disconnected {
+		return false, nil
+	}
+	if m.disconnecting {
+		return true, nil
+	}
+	if !duringClose && m.isClosed() {
+		return false, ErrModemClosed
+	}
+	if err := m.writeCommand("DISCONNECT"); err != nil {
+		return false, err
+	}
+	m.disconnecting = true
+	return true, nil
+}
+
+// writeCmdDuringClose sends shutdown commands after the modem is marked closed.
+func (m *Modem) writeCmdDuringClose(cmd string) error {
+	m.cmdWriteMu.Lock()
+	defer m.cmdWriteMu.Unlock()
+	return m.writeCommand(cmd)
+}
+
+func (m *Modem) writeCommand(cmd string) error {
 	m.cmdConn.SetWriteDeadline(time.Now().Add(time.Second * 5))
 	_, err := m.cmdConn.Write([]byte(cmd + "\r"))
 	if err != nil {
-		m.closed = true
+		m.markClosed()
+		m.cmdConn.Close()
 		debugPrint3("writeCmd err: %v", err)
 	}
 	return err
@@ -240,14 +299,15 @@ func (m *Modem) writeCmd(cmd string) error {
 // goroutine listening for incoming commands
 func (m *Modem) cmdListen() {
 	defer m.Close()
+	defer close(m.cmdDone)
 	buf := make([]byte, 1<<16)
-	for !m.closed {
+	for {
 		// VARA spec says it sends IAMALIVE every 60 seconds, so if we have not heard anything
 		// for 2 minutes, assume we have lost connection and close the modem.
 		m.cmdConn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 		l, err := m.cmdConn.Read(buf)
 		if err != nil {
-			if m.connectedState != disconnected {
+			if m.state() != disconnected {
 				log.Println("VARA modem disconnected unexpectedly!")
 			}
 			debugPrint("cmdListen err: %v", err)
@@ -326,13 +386,16 @@ func (m *Modem) sendPTT(on bool) {
 }
 
 func (m *Modem) handleDisconnected() {
-	m.connectedState = disconnected
+	m.cmdWriteMu.Lock()
+	m.setState(disconnected)
+	m.disconnecting = false
+	m.cmdWriteMu.Unlock()
 	m.bufferCount.reset()       // reset buffer count in case we had outstanding frames
 	m.setBandwidth(m.bandwidth) // reset bandwidth to default in case it was changed
 }
 
 func (m *Modem) handleConnected(cmd string) {
-	m.connectedState = connected
+	m.setState(connected)
 	parts := strings.Split(cmd, " ")
 	if len(parts) < 3 {
 		panic(fmt.Sprintf("unexpected CONNECTED command: %q", cmd))
@@ -353,7 +416,27 @@ func (m *Modem) handleConnected(cmd string) {
 }
 
 func (m *Modem) Ping() bool {
-	return !m.closed
+	return !m.isClosed()
+}
+
+func (m *Modem) isClosed() bool {
+	m.closedMu.RLock()
+	defer m.closedMu.RUnlock()
+	return m.closed
+}
+
+func (m *Modem) markClosed() {
+	m.closedMu.Lock()
+	defer m.closedMu.Unlock()
+	m.closed = true
+}
+
+func (m *Modem) state() connectedState {
+	return connectedState(atomic.LoadInt32((*int32)(&m.connectedState)))
+}
+
+func (m *Modem) setState(state connectedState) {
+	atomic.StoreInt32((*int32)(&m.connectedState), int32(state))
 }
 
 func (m *Modem) Version() (string, error) {

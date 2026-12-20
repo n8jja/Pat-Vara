@@ -56,7 +56,8 @@ type Modem struct {
 	bufferCount *bufferCount
 	closeOnce   sync.Once
 	cmdWriteMu  sync.Mutex
-	closed      uint32
+	closedMu    sync.RWMutex
+	closed      bool
 }
 
 type connectedState int32
@@ -172,7 +173,7 @@ func (m *Modem) Close() error {
 
 func (m *Modem) closeWithTimeout(timeout time.Duration) error {
 	m.closeOnce.Do(func() {
-		atomic.StoreUint32(&m.closed, 1)
+		m.markClosed()
 		defer func() {
 			m.cmdConn.Close()
 			m.cmds.Close()
@@ -261,7 +262,7 @@ func (m *Modem) writeCommand(cmd string) error {
 	m.cmdConn.SetWriteDeadline(time.Now().Add(time.Second * 5))
 	_, err := m.cmdConn.Write([]byte(cmd + "\r"))
 	if err != nil {
-		atomic.StoreUint32(&m.closed, 1)
+		m.markClosed()
 		m.cmdConn.Close()
 		debugPrint3("writeCmd err: %v", err)
 	}
@@ -388,7 +389,17 @@ func (m *Modem) Ping() bool {
 	return !m.isClosed()
 }
 
-func (m *Modem) isClosed() bool { return atomic.LoadUint32(&m.closed) != 0 }
+func (m *Modem) isClosed() bool {
+	m.closedMu.RLock()
+	defer m.closedMu.RUnlock()
+	return m.closed
+}
+
+func (m *Modem) markClosed() {
+	m.closedMu.Lock()
+	defer m.closedMu.Unlock()
+	m.closed = true
+}
 
 func (m *Modem) state() connectedState {
 	return connectedState(atomic.LoadInt32((*int32)(&m.connectedState)))

@@ -30,7 +30,7 @@ func (p *shutdownPTT) stopped() bool {
 	return len(p.states) > 0 && !p.states[len(p.states)-1]
 }
 
-func connectedTestModem(t *testing.T) (*Modem, *net.TCPConn, *bufio.Reader, *shutdownPTT) {
+func connectedTestSession(t *testing.T) (*Modem, net.Conn, *net.TCPConn, *bufio.Reader, *shutdownPTT) {
 	t.Helper()
 	cmdListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -70,8 +70,15 @@ func connectedTestModem(t *testing.T) (*Modem, *net.TCPConn, *bufio.Reader, *shu
 	}
 	ptt := &shutdownPTT{}
 	modem.SetPTT(ptt)
-	dialDone := make(chan error, 1)
-	go func() { _, err := modem.DialURL(&transport.URL{Scheme: "varafm", Target: "N1TEST"}); dialDone <- err }()
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	dialDone := make(chan dialResult, 1)
+	go func() {
+		conn, err := modem.DialURL(&transport.URL{Scheme: "varafm", Target: "N1TEST"})
+		dialDone <- dialResult{conn: conn, err: err}
+	}()
 	line, err := reader.ReadString('\r')
 	if err != nil || !strings.HasPrefix(line, "CONNECT N0CALL N1TEST") {
 		t.Fatalf("dial command: %q, %v", line, err)
@@ -79,14 +86,22 @@ func connectedTestModem(t *testing.T) (*Modem, *net.TCPConn, *bufio.Reader, *shu
 	if _, err := fmt.Fprint(cmdPeer, "CONNECTED N0CALL N1TEST 2300\r"); err != nil {
 		t.Fatal(err)
 	}
+	var session net.Conn
 	select {
-	case err := <-dialDone:
-		if err != nil {
-			t.Fatal(err)
+	case result := <-dialDone:
+		if result.err != nil {
+			t.Fatal(result.err)
 		}
+		session = result.conn
 	case <-time.After(2 * time.Second):
 		t.Fatal("dial did not complete")
 	}
+	return modem, session, cmdPeer, reader, ptt
+}
+
+func connectedTestModem(t *testing.T) (*Modem, *net.TCPConn, *bufio.Reader, *shutdownPTT) {
+	t.Helper()
+	modem, _, cmdPeer, reader, ptt := connectedTestSession(t)
 	return modem, cmdPeer, reader, ptt
 }
 

@@ -111,7 +111,14 @@ func (v *conn) Close() error {
 			<-time.After(2*time.Second - dur)
 		}
 
-		v.writeCmd("DISCONNECT")
+		waiting, requestErr := v.requestDisconnect(false)
+		if requestErr != nil {
+			err = requestErr
+			return
+		}
+		if !waiting {
+			return
+		}
 		select {
 		case _, ok := <-connectChange:
 			if !ok {

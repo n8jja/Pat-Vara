@@ -53,11 +53,12 @@ type Modem struct {
 	connectedState connectedState
 	rig            transport.PTTController
 
-	bufferCount *bufferCount
-	closeOnce   sync.Once
-	cmdWriteMu  sync.Mutex
-	closedMu    sync.RWMutex
-	closed      bool
+	bufferCount   *bufferCount
+	closeOnce     sync.Once
+	cmdWriteMu    sync.Mutex
+	disconnecting bool // guarded by cmdWriteMu
+	closedMu      sync.RWMutex
+	closed        bool
 }
 
 type connectedState int32
@@ -193,10 +194,15 @@ func (m *Modem) closeWithTimeout(timeout time.Duration) error {
 				m.handleDisconnected()
 				return
 			}
-			// Send DISCONNECT command
-			if err := m.writeCmdDuringClose("DISCONNECT"); err != nil {
+			// Subscribe before checking state: a concurrent session close may
+			// already have requested or completed the disconnect.
+			waiting, err := m.requestDisconnect(true)
+			if err != nil {
 				// The command connection is unavailable; cleanup closes subscribers.
 				m.handleDisconnected()
+				return
+			}
+			if !waiting {
 				return
 			}
 			select {
@@ -249,6 +255,27 @@ func (m *Modem) writeCmd(cmd string) error {
 		return ErrModemClosed
 	}
 	return m.writeCommand(cmd)
+}
+
+// requestDisconnect starts at most one disconnect for the current link. Callers
+// must subscribe to DISCONNECTED before calling it, then wait when it returns true.
+func (m *Modem) requestDisconnect(duringClose bool) (bool, error) {
+	m.cmdWriteMu.Lock()
+	defer m.cmdWriteMu.Unlock()
+	if m.state() == disconnected {
+		return false, nil
+	}
+	if m.disconnecting {
+		return true, nil
+	}
+	if !duringClose && m.isClosed() {
+		return false, ErrModemClosed
+	}
+	if err := m.writeCommand("DISCONNECT"); err != nil {
+		return false, err
+	}
+	m.disconnecting = true
+	return true, nil
 }
 
 // writeCmdDuringClose sends shutdown commands after the modem is marked closed.
@@ -359,7 +386,10 @@ func (m *Modem) sendPTT(on bool) {
 }
 
 func (m *Modem) handleDisconnected() {
+	m.cmdWriteMu.Lock()
 	m.setState(disconnected)
+	m.disconnecting = false
+	m.cmdWriteMu.Unlock()
 	m.bufferCount.reset()       // reset buffer count in case we had outstanding frames
 	m.setBandwidth(m.bandwidth) // reset bandwidth to default in case it was changed
 }

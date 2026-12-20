@@ -13,6 +13,7 @@ import (
 type conn struct {
 	*Modem
 	remoteCall string
+	localCall  string
 
 	lastWrite time.Time
 	closeOnce sync.Once
@@ -24,6 +25,7 @@ func (m *Modem) newConn(remoteCall string) *conn {
 	return &conn{
 		Modem:      m,
 		remoteCall: remoteCall,
+		localCall:  m.myCall,
 	}
 }
 
@@ -73,7 +75,7 @@ func (v *conn) SetWriteDeadline(t time.Time) error { return v.dataConn.SetWriteD
 func (v *conn) SetReadDeadline(t time.Time) error { return v.dataConn.SetReadDeadline(t) }
 
 // LocalAddr returns the local network address.
-func (v *conn) LocalAddr() net.Addr { return Addr{v.myCall} }
+func (v *conn) LocalAddr() net.Addr { return Addr{v.localCall} }
 
 // RemoteAddr returns the remote network address.
 func (v *conn) RemoteAddr() net.Addr { return Addr{v.remoteCall} }

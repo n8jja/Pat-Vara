@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dario.cat/mergo"
@@ -53,7 +54,7 @@ type Modem struct {
 
 	bufferCount *bufferCount
 	closeOnce   sync.Once
-	closed      bool
+	closed      uint32
 }
 
 type connectedState int
@@ -164,7 +165,7 @@ func (m *Modem) Idle() bool {
 // Close closes the RF and then the TCP connections to the VARA modem. Blocks until finished.
 func (m *Modem) Close() error {
 	m.closeOnce.Do(func() {
-		m.closed = true
+		atomic.StoreUint32(&m.closed, 1)
 		defer func() {
 			m.cmds.Close()
 			close(m.inboundConns)
@@ -225,13 +226,13 @@ func disconnectTCP(name string, port *net.TCPConn) *net.TCPConn {
 // wrapper around m.cmdConn.Write
 func (m *Modem) writeCmd(cmd string) error {
 	debugPrint3("writing cmd: %v", cmd)
-	if m.closed {
+	if m.isClosed() {
 		return ErrModemClosed
 	}
 	m.cmdConn.SetWriteDeadline(time.Now().Add(time.Second * 5))
 	_, err := m.cmdConn.Write([]byte(cmd + "\r"))
 	if err != nil {
-		m.closed = true
+		atomic.StoreUint32(&m.closed, 1)
 		debugPrint3("writeCmd err: %v", err)
 	}
 	return err
@@ -241,7 +242,7 @@ func (m *Modem) writeCmd(cmd string) error {
 func (m *Modem) cmdListen() {
 	defer m.Close()
 	buf := make([]byte, 1<<16)
-	for !m.closed {
+	for !m.isClosed() {
 		// VARA spec says it sends IAMALIVE every 60 seconds, so if we have not heard anything
 		// for 2 minutes, assume we have lost connection and close the modem.
 		m.cmdConn.SetReadDeadline(time.Now().Add(2 * time.Minute))
@@ -353,8 +354,10 @@ func (m *Modem) handleConnected(cmd string) {
 }
 
 func (m *Modem) Ping() bool {
-	return !m.closed
+	return !m.isClosed()
 }
+
+func (m *Modem) isClosed() bool { return atomic.LoadUint32(&m.closed) != 0 }
 
 func (m *Modem) Version() (string, error) {
 	resp, cancel := m.cmds.Subscribe("VERSION", "WRONG")

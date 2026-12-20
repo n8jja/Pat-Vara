@@ -85,7 +85,7 @@ func (v *conn) Close() error {
 	var err error
 	v.closeOnce.Do(func() {
 		debugPrint("Closing connection...")
-		if v.Modem.closed {
+		if v.Modem.isClosed() {
 			err = ErrModemClosed
 			return
 		}

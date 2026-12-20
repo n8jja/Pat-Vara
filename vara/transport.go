@@ -25,7 +25,7 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	if url.Scheme != m.scheme {
 		return nil, transport.ErrUnsupportedScheme
 	}
-	if m.closed {
+	if m.isClosed() {
 		return nil, ErrModemClosed
 	}
 

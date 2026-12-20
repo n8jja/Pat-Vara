@@ -30,7 +30,7 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	}
 
 	// TODO: Handle race condition here. Should prevent concurrent dialing.
-	if m.connectedState != disconnected {
+	if m.state() != disconnected {
 		return nil, errors.New("modem busy")
 	}
 
@@ -63,7 +63,7 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	}
 
 	// Start connecting
-	m.connectedState = connecting
+	m.setState(connecting)
 	cmds, cancel := m.cmds.Subscribe("CONNECTED", "DISCONNECTED")
 	defer cancel()
 	if err := m.writeCmd(fmt.Sprintf("CONNECT %s %s", m.myCall, url.Target)); err != nil {
@@ -110,7 +110,7 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 func (m *Modem) Disconnect() error {
 	ack, cancel := m.cmds.Subscribe("DISCONNECTED")
 	defer cancel()
-	if m.connectedState == disconnected {
+	if m.state() == disconnected {
 		return nil
 	}
 	if err := m.writeCmd("DISCONNECT"); err != nil {

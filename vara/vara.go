@@ -40,6 +40,8 @@ var defaultConfig = ModemConfig{
 type Modem struct {
 	scheme         string
 	myCall         string
+	dialCall       string
+	dialMu         sync.Mutex
 	config         ModemConfig
 	bandwidth      string
 	cmdConn        *net.TCPConn
@@ -338,7 +340,7 @@ func (m *Modem) handleConnected(cmd string) {
 		panic(fmt.Sprintf("unexpected CONNECTED command: %q", cmd))
 	}
 	switch src, dst := parts[1], parts[2]; {
-	case src == m.myCall:
+	case src == m.myCall || m.isDialCall(src):
 		// Handled by DialURL through pubsub.
 	case dst == m.myCall:
 		select {

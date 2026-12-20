@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/la5nta/wl2k-go/transport"
 )
@@ -32,6 +33,13 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	// TODO: Handle race condition here. Should prevent concurrent dialing.
 	if m.connectedState != disconnected {
 		return nil, errors.New("modem busy")
+	}
+	myCall := m.myCall
+	if url.User != nil && url.User.Username() != "" {
+		myCall = url.User.Username()
+	}
+	if strings.IndexFunc(myCall, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return nil, errors.New("invalid source callsign")
 	}
 
 	// Set temporary bandwidth from the URL
@@ -66,7 +74,9 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	m.connectedState = connecting
 	cmds, cancel := m.cmds.Subscribe("CONNECTED", "DISCONNECTED")
 	defer cancel()
-	if err := m.writeCmd(fmt.Sprintf("CONNECT %s %s", m.myCall, url.Target)); err != nil {
+	m.setDialCall(myCall)
+	defer m.setDialCall("")
+	if err := m.writeCmd(fmt.Sprintf("CONNECT %s %s", myCall, url.Target)); err != nil {
 		return nil, err
 	}
 
@@ -94,7 +104,9 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 		//         Should the newState include remote address?
 		//         Or maybe the complete command string instead of this enum?
 		// Hand the VARA data TCP port to the client code
-		return m.newConn(url.Target), nil
+		conn := m.newConn(url.Target)
+		conn.localCall = myCall
+		return conn, nil
 	case ctx.Err() != nil:
 		// DISCONNECTED after context cancellation.
 		return nil, ctx.Err()

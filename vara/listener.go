@@ -17,7 +17,7 @@ type listener struct {
 
 // Accept waits for and returns the next connection to the listener.
 func (m *Modem) Listen() (net.Listener, error) {
-	if m.closed {
+	if m.isClosed() {
 		return nil, ErrModemClosed
 	}
 	if err := m.writeCmd("LISTEN ON"); err != nil {

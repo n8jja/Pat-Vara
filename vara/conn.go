@@ -85,7 +85,7 @@ func (v *conn) Close() error {
 	var err error
 	v.closeOnce.Do(func() {
 		debugPrint("Closing connection...")
-		if v.Modem.closed {
+		if v.Modem.isClosed() {
 			err = ErrModemClosed
 			return
 		}
@@ -98,7 +98,7 @@ func (v *conn) Close() error {
 		v.closing = true
 		connectChange, cancel := v.cmds.Subscribe("DISCONNECTED")
 		defer cancel()
-		if v.connectedState == disconnected {
+		if v.state() == disconnected {
 			// Connection is already closed.
 			return
 		}
@@ -111,7 +111,14 @@ func (v *conn) Close() error {
 			<-time.After(2*time.Second - dur)
 		}
 
-		v.writeCmd("DISCONNECT")
+		waiting, requestErr := v.requestDisconnect(false)
+		if requestErr != nil {
+			err = requestErr
+			return
+		}
+		if !waiting {
+			return
+		}
 		select {
 		case _, ok := <-connectChange:
 			if !ok {
@@ -134,7 +141,7 @@ func (v *conn) Close() error {
 func (v *conn) Read(b []byte) (n int, err error) {
 	connectChange, cancel := v.cmds.Subscribe("DISCONNECTED")
 	defer cancel()
-	if v.connectedState != connected {
+	if v.state() != connected {
 		debugPrint("read: not connected")
 		return 0, io.EOF
 	}
@@ -184,7 +191,7 @@ func (v *conn) Read(b []byte) (n int, err error) {
 func (v *conn) Write(b []byte) (int, error) {
 	cmds, cancel := v.cmds.Subscribe("DISCONNECTED", "BUFFER")
 	defer cancel()
-	if v.connectedState != connected {
+	if v.state() != connected {
 		return 0, io.EOF
 	}
 
@@ -229,7 +236,7 @@ func (v *conn) Write(b []byte) (int, error) {
 	// Since VARA keeps the connection open until the TX buffer is empty, we need to make sure we don't
 	// keep feeding the buffer after we've sent the DISCONNECT command.
 	// To do this, we block until the disconnect is complete.
-	if v.closing && v.connectedState == connected {
+	if v.closing && v.state() == connected {
 		debugPrint("write: waiting for disconnect to complete...")
 		for cmd := range cmds {
 			if cmd != "DISCONNECTED" {

@@ -6,9 +6,15 @@ import (
 )
 
 type pubSub struct {
-	in        chan string
+	in        chan publication
 	req       chan subscriber
+	done      chan struct{}
 	closeOnce *sync.Once
+}
+
+type publication struct {
+	value     string
+	delivered chan struct{}
 }
 
 type subscriber struct {
@@ -29,12 +35,13 @@ func (s subscriber) wants(v string) bool {
 	return false
 }
 
-func (pb pubSub) Close() { pb.closeOnce.Do(func() { close(pb.in) }) }
+func (pb pubSub) Close() { pb.closeOnce.Do(func() { close(pb.done) }) }
 
 func newPubSub() pubSub {
 	pb := pubSub{
-		in:        make(chan string),
+		in:        make(chan publication),
 		req:       make(chan subscriber),
+		done:      make(chan struct{}),
 		closeOnce: new(sync.Once),
 	}
 	go func() {
@@ -47,22 +54,27 @@ func newPubSub() pubSub {
 		}()
 		for {
 			select {
-			case v, ok := <-pb.in:
+			case <-pb.done:
+				return
+			case event, ok := <-pb.in:
 				if !ok {
 					return
 				}
 				for i := 0; i < len(subscribers); i++ {
 					s := subscribers[i]
-					if !s.wants(v) {
+					if !s.wants(event.value) {
 						continue
 					}
 					select {
+					case <-pb.done:
+						return
 					case <-s.quit:
 						subscribers = append(subscribers[:i], subscribers[i+1:]...)
 						i--
-					case s.c <- v:
+					case s.c <- event.value:
 					}
 				}
+				close(event.delivered)
 			case req, ok := <-pb.req:
 				if !ok {
 					return
@@ -75,17 +87,39 @@ func newPubSub() pubSub {
 }
 
 func (in pubSub) Publish(v string) {
-	in.in <- v
+	event := publication{value: v, delivered: make(chan struct{})}
+	select {
+	case in.in <- event:
+	case <-in.done:
+		return
+	}
+	select {
+	case <-event.delivered:
+	case <-in.done:
+	}
 }
 
 func (in pubSub) Subscribe(prefix ...string) (<-chan string, func()) {
+	c, cancel, _ := in.subscribeUntil(nil, prefix...)
+	return c, cancel
+}
+
+func (in pubSub) subscribeUntil(stop <-chan struct{}, prefix ...string) (<-chan string, func(), bool) {
 	c := make(chan string, 1)
 	q := make(chan struct{}, 1)
-	in.req <- subscriber{c, q, prefix}
+	subscribed := false
+	select {
+	case in.req <- subscriber{c, q, prefix}:
+		subscribed = true
+	case <-in.done:
+		close(c)
+	case <-stop:
+		close(c)
+	}
 	return c, func() {
 		select {
 		case q <- struct{}{}:
 		default:
 		}
-	}
+	}, subscribed
 }

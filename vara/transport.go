@@ -25,12 +25,12 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	if url.Scheme != m.scheme {
 		return nil, transport.ErrUnsupportedScheme
 	}
-	if m.closed {
+	if m.isClosed() {
 		return nil, ErrModemClosed
 	}
 
 	// TODO: Handle race condition here. Should prevent concurrent dialing.
-	if m.connectedState != disconnected {
+	if m.state() != disconnected {
 		return nil, errors.New("modem busy")
 	}
 
@@ -63,7 +63,7 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 	}
 
 	// Start connecting
-	m.connectedState = connecting
+	m.setState(connecting)
 	cmds, cancel := m.cmds.Subscribe("CONNECTED", "DISCONNECTED")
 	defer cancel()
 	if err := m.writeCmd(fmt.Sprintf("CONNECT %s %s", m.myCall, url.Target)); err != nil {
@@ -110,13 +110,13 @@ func (m *Modem) DialURLContext(ctx context.Context, url *transport.URL) (net.Con
 func (m *Modem) Disconnect() error {
 	ack, cancel := m.cmds.Subscribe("DISCONNECTED")
 	defer cancel()
-	if m.connectedState == disconnected {
-		return nil
-	}
-	if err := m.writeCmd("DISCONNECT"); err != nil {
+	waiting, err := m.requestDisconnect(false)
+	if err != nil || !waiting {
 		return err
 	}
-	<-ack
+	if _, ok := <-ack; !ok {
+		return ErrModemClosed
+	}
 	return nil
 }
 
@@ -125,8 +125,8 @@ func (m *Modem) Abort() error {
 	err := m.writeCmd("ABORT")
 	// VARA does not send a DISCONNECTED state change after ABORT if it's
 	// already in the process of disconnecting, so we have to fake it.
-	m.cmds.Publish("DISCONNECTED")
 	m.handleDisconnected()
+	m.cmds.Publish("DISCONNECTED")
 	return err
 }
 

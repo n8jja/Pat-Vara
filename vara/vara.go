@@ -87,6 +87,7 @@ func NewModem(scheme string, myCall string, config ModemConfig) (*Modem, error) 
 		bufferCount:    newBufferCount(),
 	}
 	if err := m.start(); err != nil {
+		m.cmds.Close()
 		return nil, err
 	}
 	return m, nil
@@ -104,9 +105,19 @@ func (m *Modem) SetBusyFunc(fn BusyFunc) { m.busyFunc = fn }
 
 // Start establishes TCP connections with the VARA modem program. This must be called before
 // sending commands to the modem.
-func (m *Modem) start() error {
+func (m *Modem) start() (err error) {
+	defer func() {
+		if err != nil {
+			if m.dataConn != nil {
+				m.dataConn.Close()
+			}
+			if m.cmdConn != nil {
+				m.cmdConn.Close()
+			}
+		}
+	}()
+
 	// Open command port TCP connection
-	var err error
 	m.cmdConn, err = m.connectTCP("command", m.config.CmdPort)
 	if err != nil {
 		return err
